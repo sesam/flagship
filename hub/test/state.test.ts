@@ -825,4 +825,39 @@ describe("FlagshipHubCore DO write-quota protection and corrupt-row resilience",
     const routeRes = await reqJson(hub, "/api/route", "POST", { title: "Check routing with corrupt row" });
     expect(routeRes.status).toBe(200);
   });
+
+  it("reconciles stale active threads that disappeared from Lookout heartbeats", async () => {
+    const db = new DatabaseSync(":memory:");
+    const baseSql = createSqliteAdapter(db);
+    const hub = new FlagshipHubCore(baseSql, "0.1.0", async () => ({ ok: true }));
+
+    // Seed an active thread, then age its last_progress_at past OFFLINE_NODE_MS
+    await reqJson(
+      hub,
+      "/api/nodes/heartbeat",
+      "POST",
+      makeHeartbeat([
+        { threadId: "mcp:launch:stale-1", title: "Old launched task", status: "running", itemCount: 1 },
+        { threadId: "t-current", title: "Active task", status: "running", itemCount: 2 },
+      ]),
+    );
+    const oldTs = new Date(Date.now() - 10 * 60_000).toISOString();
+    db.prepare("UPDATE threads SET last_progress_at = ?, updated_at = ? WHERE thread_id = ?").run(
+      oldTs,
+      oldTs,
+      "mcp:launch:stale-1",
+    );
+
+    // Next heartbeat omits the settled/aged-out thread
+    await reqJson(
+      hub,
+      "/api/nodes/heartbeat",
+      "POST",
+      makeHeartbeat([{ threadId: "t-current", title: "Active task", status: "running", itemCount: 3 }]),
+    );
+
+    const ov = (await reqJson(hub, "/api/overview")).data as unknown as OverviewResponse;
+    expect(ov.inFlight).toHaveLength(1);
+    expect(ov.inFlight[0].threadId).toBe("t-current");
+  });
 });

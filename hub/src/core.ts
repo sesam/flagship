@@ -902,7 +902,7 @@ export class FlagshipHubCore {
     }
 
     // Reconcile observed T3 threads & detect state transitions
-    if (Array.isArray(payload.threads) && payload.threads.length > 0) {
+    if (Array.isArray(payload.threads)) {
       let existingSqlRows: ThreadRow[] = [];
       if (!storageDegraded) {
         try {
@@ -917,9 +917,11 @@ export class FlagshipHubCore {
       const sqlByThreadId = new Map<string, ThreadRow>(
         existingSqlRows.map((r) => [r.thread_id, r]),
       );
+      const seenThreadIds = new Set<string>();
 
       for (const th of payload.threads) {
         if (!th.threadId) continue;
+        seenThreadIds.add(th.threadId);
         const threadKey = `${payload.nodeId}:${th.threadId}`;
         const sqlPrev = sqlByThreadId.get(th.threadId);
         const prev = this.liveThreads.get(threadKey) ?? sqlPrev;
@@ -1073,6 +1075,40 @@ export class FlagshipHubCore {
               { link: th.link, lastProgressAt },
             ),
           );
+        }
+      }
+
+      // Reconcile previously active threads that disappeared from Lookout's snapshot
+      // (e.g. settled threads Lookout omits, or old mcp:launch:* threads aged past top-12).
+      const activeStatuses = new Set(["running", "starting", "queued", "preparing"]);
+      for (const row of existingSqlRows) {
+        if (seenThreadIds.has(row.thread_id)) continue;
+        if (!activeStatuses.has(row.status) && row.settled) continue;
+        if (!activeStatuses.has(row.status)) continue;
+        const lastProgMs = Date.parse(row.last_progress_at || row.updated_at || "");
+        const agedOut = !Number.isFinite(lastProgMs) || nowMs - lastProgMs > OFFLINE_NODE_MS;
+        if (!agedOut && !(payload.threads.length > 0 && normalizedTelemetry.activeThreads === 0)) {
+          continue;
+        }
+        const threadKey = `${payload.nodeId}:${row.thread_id}`;
+        this.liveThreads.delete(threadKey);
+        if (!storageDegraded) {
+          try {
+            this.sql.exec(
+              "UPDATE threads SET status = 'completed', settled = 1, stalled = 0, updated_at = ? WHERE node_id = ? AND thread_id = ?",
+              now,
+              payload.nodeId,
+              row.thread_id,
+            );
+            this.sql.exec(
+              "UPDATE ideas SET status = 'done', updated_at = ? WHERE thread_id = ? AND status = 'dispatched'",
+              now,
+              row.thread_id,
+            );
+          } catch (err) {
+            if (!isStorageQuotaError(err)) throw err;
+            storageDegraded = true;
+          }
         }
       }
     }
