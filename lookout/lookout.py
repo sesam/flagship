@@ -19,6 +19,7 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -31,6 +32,8 @@ from typing import Any
 
 DEFAULT_CONFIG_PATH = Path.home() / ".flagship" / "lookout.json"
 RUNNING = True
+_DARWIN_TOTAL_RAM_MB: int | None = None
+_DEVICE_CACHE: tuple[float, list[dict[str, str]]] = (0.0, [])
 
 
 def _handle_signal(_signum: int, _frame: Any) -> None:
@@ -92,13 +95,16 @@ def collect_ram_mb() -> tuple[int, int, int]:
             return 0, 0, 0
 
     if sys_name == "darwin":
+        global _DARWIN_TOTAL_RAM_MB
         try:
-            sysctl_bin = shutil.which("sysctl") or "/usr/sbin/sysctl"
+            if _DARWIN_TOTAL_RAM_MB is None:
+                sysctl_bin = shutil.which("sysctl") or "/usr/sbin/sysctl"
+                total_bytes = int(
+                    subprocess.check_output([sysctl_bin, "-n", "hw.memsize"], timeout=3).decode().strip()
+                )
+                _DARWIN_TOTAL_RAM_MB = total_bytes // (1024 * 1024)
+            total_mb = _DARWIN_TOTAL_RAM_MB
             vm_stat_bin = shutil.which("vm_stat") or "/usr/bin/vm_stat"
-            total_bytes = int(
-                subprocess.check_output([sysctl_bin, "-n", "hw.memsize"], timeout=3).decode().strip()
-            )
-            total_mb = total_bytes // (1024 * 1024)
             vm_out = subprocess.check_output([vm_stat_bin], timeout=3).decode()
             page_match = re.search(r"page size of (\d+) bytes", vm_out)
             page_size = int(page_match.group(1)) if page_match else 16384
@@ -224,6 +230,18 @@ def detect_mobile_devices() -> list[dict[str, str]]:
     return devices
 
 
+def detect_mobile_devices_cached(ttl_seconds: int = 300) -> list[dict[str, str]]:
+    """Cache mobile device probes so adb/xcrun are not spawned on every heartbeat tick."""
+    global _DEVICE_CACHE
+    now = time.monotonic()
+    cached_at, cached_devices = _DEVICE_CACHE
+    if cached_at > 0.0 and (now - cached_at) < ttl_seconds:
+        return cached_devices
+    devices = detect_mobile_devices()
+    _DEVICE_CACHE = (now, devices)
+    return devices
+
+
 def find_t3_binary(configured: str | None = None) -> str | None:
     if configured and Path(configured).exists():
         return configured
@@ -278,13 +296,156 @@ def discover_projects(config: dict[str, Any]) -> list[dict[str, str]]:
     return projects
 
 
+def poll_t3_threads_sqlite(
+    projects: list[dict[str, str]],
+    t3_home: str | None = None,
+    environment_id: str | None = None,
+    max_projects_per_tick: int = 50,
+) -> list[dict[str, Any]] | None:
+    """Read active/recent T3 threads directly from statev2.sqlite in read-only mode.
+
+    Avoids spawning dozens of `t3` CLI subprocesses per tick (which also mint/revoke
+    an `auth_sessions` row per invocation and trigger server trace log churn).
+    Returns None when statev2.sqlite is unavailable so the caller can fall back to CLI.
+    """
+    base = Path(t3_home) if t3_home else Path.home() / ".t3"
+    db_path = base / "userdata" / "statev2.sqlite"
+    if not db_path.is_file():
+        return None
+
+    batch = projects[:max_projects_per_tick]
+    by_root: dict[str, dict[str, str]] = {}
+    for proj in batch:
+        raw_path = proj.get("path")
+        if not raw_path:
+            continue
+        by_root[os.path.realpath(os.path.expanduser(raw_path))] = proj
+    if not by_root:
+        return []
+
+    env_id = environment_id or read_t3_environment_id(t3_home)
+    now = now_iso()
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        conn.execute("PRAGMA query_only = ON")
+        proj_rows = conn.execute(
+            "SELECT project_id, workspace_root FROM projection_projects WHERE deleted_at IS NULL"
+        ).fetchall()
+        matched_project_ids: dict[str, dict[str, str]] = {}
+        for project_id, workspace_root in proj_rows:
+            norm_root = os.path.realpath(os.path.expanduser(str(workspace_root or "")))
+            if norm_root in by_root:
+                matched_project_ids[str(project_id)] = by_root[norm_root]
+        if not matched_project_ids:
+            return []
+
+        placeholders = ",".join("?" for _ in matched_project_ids)
+        rows = conn.execute(
+            f"""
+            SELECT
+                t.thread_id,
+                t.project_id,
+                t.title,
+                t.updated_at,
+                COALESCE(c.item_count, 0) AS item_count,
+                (
+                    SELECT r.status
+                    FROM orchestration_v2_projection_runs r
+                    WHERE r.thread_id = t.thread_id
+                    ORDER BY r.ordinal DESC
+                    LIMIT 1
+                ) AS latest_status,
+                json_extract(t.payload_json, '$.settledAt') AS settled_at,
+                json_extract(t.payload_json, '$.settledOverride') AS settled_override,
+                json_extract(t.payload_json, '$.snoozedUntil') AS snoozed_until,
+                json_extract(t.payload_json, '$.lineage.parentThreadId') AS parent_thread_id
+            FROM orchestration_v2_projection_threads t
+            LEFT JOIN orchestration_v2_projection_thread_item_counts c
+                ON c.thread_id = t.thread_id
+            WHERE t.deleted_at IS NULL
+              AND t.archived_at IS NULL
+              AND t.project_id IN ({placeholders})
+            ORDER BY t.updated_at DESC
+            """,
+            tuple(matched_project_ids.keys()),
+        ).fetchall()
+
+        per_project_counts: dict[str, int] = {}
+        observed: list[dict[str, Any]] = []
+        for (
+            tid,
+            pid,
+            title,
+            updated_at,
+            item_count,
+            latest_status,
+            settled_at,
+            settled_override,
+            snoozed_until,
+            parent_thread_id,
+        ) in rows:
+            pid_str = str(pid)
+            count = per_project_counts.get(pid_str, 0)
+            if count >= 12:
+                continue
+            per_project_counts[pid_str] = count + 1
+
+            status = str(latest_status or "idle")
+            settled = bool(settled_at or settled_override == "settled")
+            if settled and status not in ("running", "waiting", "failed"):
+                continue
+
+            snoozed = bool(snoozed_until and str(snoozed_until) > now)
+            proj = matched_project_ids[pid_str]
+            clean_title = str(title or "(untitled)")
+            link = f"[{clean_title}](t3-thread://v2/{env_id}/{tid})" if env_id else None
+            observed.append(
+                {
+                    "threadId": str(tid),
+                    "projectId": pid_str,
+                    "projectTitle": proj["title"],
+                    "projectPath": proj["path"],
+                    "title": clean_title,
+                    "link": link,
+                    "status": status,
+                    "settled": settled,
+                    "snoozed": snoozed,
+                    "itemCount": int(item_count or 0),
+                    "updatedAt": str(updated_at or now),
+                    "parentThreadId": str(parent_thread_id) if parent_thread_id else None,
+                }
+            )
+        return observed
+    except sqlite3.Error:
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def poll_t3_threads(
     t3_bin: str | None,
     projects: list[dict[str, str]],
     max_projects_per_tick: int = 50,
+    t3_home: str | None = None,
+    environment_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Query active/recent T3 threads via t3 CLI without touching SQLite directly."""
-    if not t3_bin or not projects:
+    """Query active/recent T3 threads (prefers read-only SQLite; falls back to t3 CLI)."""
+    if not projects:
+        return []
+
+    sqlite_result = poll_t3_threads_sqlite(
+        projects,
+        t3_home=t3_home,
+        environment_id=environment_id,
+        max_projects_per_tick=max_projects_per_tick,
+    )
+    if sqlite_result is not None:
+        return sqlite_result
+
+    if not t3_bin:
         return []
 
     def _poll_one(proj: dict[str, str]) -> list[dict[str, Any]]:
@@ -483,17 +644,24 @@ def execute_command(
 def build_heartbeat(config: dict[str, Any], include_threads: bool = True) -> dict[str, Any]:
     ram_total, ram_free, ram_pct = collect_ram_mb()
     t3_bin = find_t3_binary(config.get("t3Bin"))
+    t3_home = config.get("t3Home")
+    env_id = config.get("environmentId") or read_t3_environment_id(t3_home)
     projects = discover_projects(config)
-    threads = poll_t3_threads(t3_bin, projects) if include_threads else []
+    threads = (
+        poll_t3_threads(t3_bin, projects, t3_home=t3_home, environment_id=env_id)
+        if include_threads
+        else []
+    )
     active_statuses = {"running", "starting", "queued", "preparing"}
     active_threads = sum(1 for t in threads if not t.get("settled") and t.get("status") in active_statuses)
-    devices = detect_mobile_devices() if config.get("probeDevices", True) else []
+    device_ttl = max(30, int(config.get("deviceProbeIntervalSeconds", 300)))
+    devices = detect_mobile_devices_cached(ttl_seconds=device_ttl) if config.get("probeDevices", True) else []
 
     return {
         "nodeId": config["nodeId"],
         "name": config["name"],
         "role": config.get("role", "vm"),
-        "environmentId": config.get("environmentId") or read_t3_environment_id(config.get("t3Home")),
+        "environmentId": env_id,
         "owner": config.get("owner") or getpass.getuser(),
         "platform": platform.system().lower(),
         "arch": platform.machine().lower(),

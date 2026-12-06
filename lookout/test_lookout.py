@@ -52,6 +52,75 @@ class LookoutTests(unittest.TestCase):
             self.assertFalse(res_flag["ok"])
             self.assertIn("must not start with '-'", res_flag["error"])
 
+    def test_poll_t3_threads_sqlite_reads_active_and_skips_settled(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t3_home = Path(tmp)
+            userdata = t3_home / "userdata"
+            userdata.mkdir()
+            repo = t3_home / "my-repo"
+            repo.mkdir()
+            db_path = userdata / "statev2.sqlite"
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE projection_projects (
+                    project_id TEXT PRIMARY KEY,
+                    workspace_root TEXT NOT NULL,
+                    deleted_at TEXT
+                );
+                CREATE TABLE orchestration_v2_projection_threads (
+                    thread_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    archived_at TEXT,
+                    deleted_at TEXT,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_runs (
+                    run_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    ordinal INTEGER NOT NULL,
+                    status TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_thread_item_counts (
+                    thread_id TEXT PRIMARY KEY,
+                    item_count INTEGER NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "INSERT INTO projection_projects VALUES (?, ?, NULL)",
+                ("p1", str(repo)),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, NULL, NULL, ?)",
+                ("t-run", "p1", "Active task", "2026-12-06T12:00:00Z", "{}"),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, NULL, NULL, ?)",
+                ("t-done", "p1", "Settled task", "2026-12-06T11:00:00Z", '{"settledAt":"2026-12-06T11:00:00Z"}'),
+            )
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r1', 't-run', 1, 'running')")
+            conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r2', 't-done', 1, 'completed')")
+            conn.execute("INSERT INTO orchestration_v2_projection_thread_item_counts VALUES ('t-run', 7)")
+            conn.commit()
+            conn.close()
+
+            threads = lookout.poll_t3_threads(
+                t3_bin=None,
+                projects=[{"title": "my-repo", "path": str(repo)}],
+                t3_home=str(t3_home),
+                environment_id="env-123",
+            )
+            self.assertEqual(len(threads), 1)
+            self.assertEqual(threads[0]["threadId"], "t-run")
+            self.assertEqual(threads[0]["status"], "running")
+            self.assertEqual(threads[0]["itemCount"], 7)
+            self.assertEqual(threads[0]["link"], "[Active task](t3-thread://v2/env-123/t-run)")
+
 
 if __name__ == "__main__":
     unittest.main()
