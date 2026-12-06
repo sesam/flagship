@@ -2,7 +2,20 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PYTHON_BIN="$(python3 -c 'import sys; print(sys.executable)')"
+GO_BIN="$HOME/.local/bin/flagship-lookout"
+if [ -d "$SCRIPT_DIR/go" ] && command -v go >/dev/null 2>&1; then
+  mkdir -p "$HOME/.local/bin"
+  (cd "$SCRIPT_DIR/go" && go build -ldflags="-s -w" -o "$GO_BIN" .)
+fi
+if [ -x "$GO_BIN" ]; then
+  EXEC_ARGS="    <string>${GO_BIN}</string>
+    <string>run</string>"
+else
+  PYTHON_BIN="$(python3 -c 'import sys; print(sys.executable)')"
+  EXEC_ARGS="    <string>${PYTHON_BIN}</string>
+    <string>${SCRIPT_DIR}/lookout.py</string>
+    <string>run</string>"
+fi
 PLIST_DIR="$HOME/Library/LaunchAgents"
 PLIST_FILE="$PLIST_DIR/dev.flagship.lookout.plist"
 LOG_DIR="$HOME/.flagship/logs"
@@ -17,9 +30,7 @@ cat > "$PLIST_FILE" <<EOF
   <string>dev.flagship.lookout</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${PYTHON_BIN}</string>
-    <string>${SCRIPT_DIR}/lookout.py</string>
-    <string>run</string>
+${EXEC_ARGS}
   </array>
   <key>EnvironmentVariables</key>
   <dict>
